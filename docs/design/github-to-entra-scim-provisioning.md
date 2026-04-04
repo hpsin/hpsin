@@ -6,73 +6,112 @@
 
 ## Overview
 
-This document describes the design of an application that synchronizes identity lifecycle events from a GitHub Organization to a Microsoft Entra ID tenant using the new [SCIM 2.0 Provisioning APIs](https://techcommunity.microsoft.com/blog/microsoft-entra-blog/microsoft-entra-expands-scim-support-with-new-scim-2-0-apis-for-identity-lifecyc/4507465).
+This document describes the design of an open-source, self-hosted application that synchronizes identity lifecycle events from a GitHub Organization **or** Enterprise to a Microsoft Entra ID tenant using the new [SCIM 2.0 Provisioning APIs](https://techcommunity.microsoft.com/blog/microsoft-entra-blog/microsoft-entra-expands-scim-support-with-new-scim-2-0-apis-for-identity-lifecyc/4507465).
 
-The application acts as an intermediary: it receives webhooks from a GitHub App installed on a GitHub Organization, translates those events into SCIM operations, and pushes them to a linked Microsoft Entra tenant. The Entra tenant is assumed to be managed entirely by this application (empty besides the consenting admin).
+The application acts as an intermediary: it receives webhooks from GitHub (via a GitHub App or a standalone enterprise webhook), translates those events into SCIM operations, and pushes them to a configured Microsoft Entra tenant. The Entra tenant is assumed to be managed entirely by this application (empty besides the consenting admin).
+
+### Deployment Model
+
+Each deployment of this application connects **exactly one** GitHub target (a single organization _or_ a single enterprise) to **exactly one** Entra tenant. Operators run the app in their own infrastructure. There is no multi-tenant SaaS model — the app stores credentials for its single GitHub target and single Entra tenant.
+
+### Operating Modes
+
+The app supports two mutually exclusive modes, selected at deployment time via configuration:
+
+| Mode | GitHub Target | Webhook Source | Team Scope |
+|---|---|---|---|
+| **Org mode** | A single GitHub Organization | GitHub App webhook delivery | Org-level teams only |
+| **Enterprise mode** | A single GitHub Enterprise | Standalone webhook endpoint (enterprise webhook) | Enterprise teams _and_ org-level teams |
+
+> **Why two modes?** GitHub Apps do not currently support enterprise-level webhooks. To receive enterprise events (e.g., enterprise team changes, enterprise member additions), the app must be configured as a standalone webhook target on the enterprise. In enterprise mode, the GitHub App is still installed (for REST API access) but webhooks arrive via the enterprise webhook URL, not the App.
 
 ### Goals
 
-- Provision GitHub Org members as Entra users via SCIM.
-- Deprovision Entra users when they are removed from the GitHub Org.
-- Create Entra security groups that mirror GitHub teams; keep membership in sync.
+- Provision GitHub members as Entra users via SCIM.
+- Deprovision Entra users when they are removed from GitHub.
+- Create Entra security groups that mirror GitHub teams (org teams in org mode; org + enterprise teams in enterprise mode); keep membership in sync.
 - Configure provisioned Entra users with credentials that federate sign-in through GitHub.
-- Provide a setup flow where an Entra admin consents to the app and links it to a GitHub App installation.
+- Provide a setup flow where an Entra admin consents to the app and connects it to the configured GitHub target.
 
 ### Non-Goals (v1)
 
 - Reverse-sync (Entra → GitHub).
 - Provisioning of GitHub repository permissions into Entra.
-- Support for multiple GitHub Orgs linked to a single Entra tenant.
+- Connecting multiple GitHub targets or multiple Entra tenants in a single deployment.
 
 ---
 
 ## Architecture
 
+### Org Mode
+
 ```
 ┌──────────────┐  webhooks   ┌──────────────────────┐  SCIM 2.0    ┌─────────────────┐
 │  GitHub Org  │────────────▶│  Provisioning App    │─────────────▶│  Microsoft      │
-│  (source of  │             │  (this application)  │              │  Entra ID       │
+│  (source of  │  (via App)  │  (self-hosted)       │              │  Entra ID       │
 │   truth)     │◀────────────│                      │              │  (target)       │
 │              │  REST API   │  - Webhook receiver  │              │                 │
 └──────────────┘  (read)     │  - SCIM client       │              └─────────────────┘
-                             │  - Linking / setup   │
+                             │  - Setup UI          │
                              │  - Auth federation   │
-                             │    endpoint          │
                              └──────────────────────┘
 ```
+
+### Enterprise Mode
+
+```
+┌──────────────────┐  enterprise   ┌──────────────────────┐  SCIM 2.0   ┌─────────────┐
+│  GitHub          │  webhook      │  Provisioning App    │────────────▶│  Microsoft  │
+│  Enterprise      │──────────────▶│  (self-hosted)       │             │  Entra ID   │
+│  (source of      │               │                      │             │  (target)   │
+│   truth)         │◀──────────────│  - Webhook receiver  │             │             │
+│                  │  REST API     │  - SCIM client       │             └─────────────┘
+│  ┌────────────┐  │  (via App)    │  - Setup UI          │
+│  │ Org(s)     │  │               │  - Auth federation   │
+│  └────────────┘  │               └──────────────────────┘
+└──────────────────┘
+```
+
+> In enterprise mode, webhooks arrive as standard GitHub enterprise webhook POSTs (not via the GitHub App). The GitHub App is still installed on the enterprise for REST API access to members, orgs, and teams.
 
 ### Component Summary
 
 | Component | Role |
 |---|---|
-| **GitHub App** | Installed on the GitHub Org. Delivers webhooks for membership and team events. Provides REST API access to read org members and teams for initial sync. |
-| **Provisioning App** | Receives webhooks, maps GitHub identities to SCIM resources, and calls the Entra SCIM API. Also hosts the admin consent + linking flow and the authentication federation endpoint. |
+| **GitHub App** | Installed on the target org (org mode) or enterprise (enterprise mode). Provides REST API access to read members and teams. In org mode, also delivers webhooks. |
+| **Enterprise Webhook** | _(Enterprise mode only.)_ A webhook URL configured on the GitHub Enterprise to deliver enterprise-level events (member changes, enterprise team changes) directly to the app. |
+| **Provisioning App** | Self-hosted by the operator. Receives webhooks, maps GitHub identities to SCIM resources, and calls the Entra SCIM API. Also hosts the admin consent + linking flow and the authentication federation endpoint. |
 | **Microsoft Entra ID** | Target directory. Exposes SCIM 2.0 endpoints under `https://graph.microsoft.com/rp/scim` for user and group management. |
 
 ---
 
-## GitHub App Configuration
+## GitHub Configuration
 
-### Registration
+### GitHub App Registration
 
-A GitHub App is registered (either publicly listed or within the org) with the following configuration:
+A GitHub App is registered for the operator's use. It is installed on a **single** org (org mode) or a **single** enterprise (enterprise mode).
 
 | Setting | Value |
 |---|---|
 | **Webhook URL** | `https://<app-host>/api/github/webhooks` |
 | **Webhook secret** | A shared secret for HMAC-SHA256 signature verification |
 | **Callback URL** | `https://<app-host>/api/github/callback` (for installation setup flow) |
+| **Webhooks active** | ✅ in org mode; may be disabled in enterprise mode (see below) |
 
-### Permissions
+### GitHub App Permissions
 
-| Scope | Level | Purpose |
-|---|---|---|
-| **Organization → Members** | Read | Read org member list; receive `organization` and `membership` webhook events |
-| **Organization → Administration** | Read | Receive org-level events such as `organization` renames |
+| Scope | Level | Used In | Purpose |
+|---|---|---|---|
+| **Organization → Members** | Read | Both modes | Read org member list; receive `organization` and `membership` webhook events (org mode) |
+| **Organization → Administration** | Read | Both modes | Receive org-level events such as `organization` renames |
+| **Enterprise → Members** | Read | Enterprise mode | Read enterprise member list via REST API |
+| **Enterprise → Teams** | Read | Enterprise mode | Read enterprise teams and membership via REST API |
 
-> **Note:** Write access to Members is _not_ required because the application is read-only on the GitHub side; it only _reads_ the source of truth and _writes_ to Entra.
+> **Note:** Write access is _not_ required in either mode. The app is read-only on the GitHub side.
 
-### Webhook Event Subscriptions
+### Webhook Event Subscriptions — Org Mode
+
+In org mode, webhooks are delivered by the GitHub App:
 
 | Event | Trigger | App Action |
 |---|---|---|
@@ -80,12 +119,35 @@ A GitHub App is registered (either publicly listed or within the org) with the f
 | `membership` | User added to or removed from a team | Add / remove user from corresponding Entra group |
 | `team` | Team created, deleted, edited | Create / delete / update corresponding Entra group |
 
+### Webhook Delivery — Enterprise Mode (Standalone Webhook)
+
+GitHub Apps do not currently support enterprise-level webhooks. In enterprise mode, the operator configures a **standalone enterprise webhook** pointing at the app:
+
+| Enterprise Webhook Setting | Value |
+|---|---|
+| **Payload URL** | `https://<app-host>/api/github/webhooks` (same endpoint) |
+| **Content type** | `application/json` |
+| **Secret** | The same HMAC secret used for App webhooks |
+| **Events** | `members`, `membership`, `team`, `enterprise_team` (select only needed events) |
+
+The app distinguishes enterprise webhooks from App webhooks by inspecting the payload structure (enterprise webhooks include an `enterprise` key at the top level).
+
+**Enterprise webhook events of interest:**
+
+| Event | Trigger | App Action |
+|---|---|---|
+| `membership` | Enterprise member added or removed | Provision / deprovision Entra user |
+| `team` | Org-level team created, deleted, edited | Create / delete / update corresponding Entra group |
+| `enterprise_team` | Enterprise team created, deleted, edited, or membership changed | Create / delete / update corresponding Entra group; add / remove members |
+
+> In enterprise mode, the app syncs **both** enterprise-level teams and org-level teams from all orgs within the enterprise that the GitHub App installation covers.
+
 ### Authentication (GitHub side)
 
 The app authenticates to the GitHub REST API using a **GitHub App installation access token**:
 
 1. App generates a JWT signed with its private key.
-2. App exchanges the JWT for a short-lived installation access token scoped to the Org installation (`POST /app/installations/{installation_id}/access_tokens`).
+2. App exchanges the JWT for a short-lived installation access token scoped to the org or enterprise installation (`POST /app/installations/{installation_id}/access_tokens`).
 3. Installation tokens are cached and refreshed before expiry (1-hour lifetime).
 
 ---
@@ -94,11 +156,11 @@ The app authenticates to the GitHub REST API using a **GitHub App installation a
 
 ### Registration
 
-A **multi-tenant** application is registered in a "home" Entra tenant controlled by the app operator:
+Because the app is self-hosted and targets a single Entra tenant, the Entra app registration can be either **single-tenant** (registered directly in the target tenant) or **multi-tenant** (registered in a separate "home" tenant). For simplicity, we recommend registering the app directly in the target Entra tenant:
 
 | Setting | Value |
 |---|---|
-| **Supported account types** | Accounts in any organizational directory (Multi-tenant) |
+| **Supported account types** | Accounts in this organizational directory only (Single tenant) — or Multi-tenant if preferred |
 | **Redirect URI** | `https://<app-host>/api/entra/callback` |
 | **Application ID URI** | `api://<client-id>` |
 
@@ -125,7 +187,7 @@ Because the app uses high-privilege application permissions, the Entra tenant ad
    ```
 2. Admin signs in, reviews permissions, and grants consent.
 3. Entra redirects to the app's callback with `admin_consent=True` and the `tenant` ID.
-4. The app stores the mapping: **GitHub Org Installation ID ↔ Entra Tenant ID**.
+4. The app stores the tenant ID in its `config` table, completing the GitHub ↔ Entra link.
 
 ### Token Acquisition
 
@@ -157,7 +219,9 @@ These are one-time setup steps performed by the Entra tenant admin. The app's se
 
 ## Setup / Linking Flow
 
-The setup flow connects a GitHub Org installation to an Entra tenant. The administrator performs this once.
+The setup flow connects the single GitHub target to the single Entra tenant. The administrator performs this once per deployment.
+
+### Org Mode Setup
 
 ```
 ┌─────────┐         ┌─────────────┐         ┌─────────┐
@@ -182,9 +246,7 @@ The setup flow connects a GitHub Org installation to an Entra tenant. The admini
      │  6. Redirect back with tenant ID             │
      │──────────────────────▶│                      │
      │                       │                      │
-     │                       │  7. Store mapping:   │
-     │                       │     installation ↔   │
-     │                       │     tenant           │
+     │                       │  7. Store config     │
      │                       │                      │
      │                       │  8. Trigger initial  │
      │                       │     full sync        │
@@ -194,7 +256,18 @@ The setup flow connects a GitHub Org installation to an Entra tenant. The admini
      │◀──────────────────────│                      │
 ```
 
-After linking, the app performs an **initial full sync** (see below).
+### Enterprise Mode Setup
+
+Enterprise mode setup adds an extra step: the admin must also configure the standalone enterprise webhook on GitHub, since GitHub Apps cannot deliver enterprise webhooks.
+
+1. Admin installs the GitHub App on the enterprise (for REST API access).
+2. Admin navigates to the app setup page, selects enterprise mode, and connects the Entra tenant (admin consent flow — same as above).
+3. App displays the webhook URL and secret for the admin to configure on the enterprise.
+4. Admin goes to **GitHub Enterprise Settings → Webhooks → Add webhook** and enters the URL, secret, and selects the relevant events.
+5. App receives a `ping` event from the enterprise webhook and confirms connectivity.
+6. App triggers the initial full sync.
+
+After setup is complete, the app performs an **initial full sync** (see below).
 
 ---
 
@@ -202,12 +275,14 @@ After linking, the app performs an **initial full sync** (see below).
 
 ### Webhook Verification
 
-All incoming GitHub webhooks are verified using HMAC-SHA256:
+All incoming GitHub webhooks — whether from the GitHub App (org mode) or the enterprise webhook (enterprise mode) — are verified using HMAC-SHA256:
 - Compute `HMAC-SHA256(webhook_secret, raw_body)`.
 - Compare with the `X-Hub-Signature-256` header.
 - Reject requests that do not match.
 
-### Event Handling
+Both webhook sources share the same endpoint (`/api/github/webhooks`) and the same HMAC secret. The app detects the source by checking for an `enterprise` key in the payload (present on enterprise webhooks, absent on org-level App webhooks).
+
+### Event Handling — Org Mode
 
 #### `organization` — member_added
 
@@ -275,6 +350,32 @@ All incoming GitHub webhooks are verified using HMAC-SHA256:
    }
    ```
 
+### Event Handling — Enterprise Mode (additional events)
+
+In enterprise mode, the app handles all of the org-level events above (they arrive via the enterprise webhook rather than the App webhook), **plus** these enterprise-specific events:
+
+#### `membership` — enterprise member added/removed
+
+Enterprise-level `membership` events fire when a user is added to or removed from the enterprise itself (as opposed to a specific org).
+
+1. **Added:** Provision the user in Entra using the same flow as `organization.member_added`.
+2. **Removed:** Deprovision the user (soft-delete) using the same flow as `organization.member_removed`. Also remove the user from all Entra groups.
+
+#### `enterprise_team` — created / deleted / edited
+
+Enterprise teams span the entire enterprise (not scoped to a single org). They are synced to Entra groups the same way org-level teams are:
+
+1. **Created:** `POST /Groups` with `externalId` set to the enterprise team ID, `displayName` prefixed with a configurable marker (default: `[Enterprise]`, set via `ENTERPRISE_TEAM_PREFIX` env var) to distinguish from org teams.
+2. **Deleted:** `DELETE /Groups/{entra-group-id}`.
+3. **Edited:** `PATCH /Groups/{entra-group-id}` with updated attributes.
+
+#### `enterprise_team` — member added/removed
+
+1. Look up both the Entra User ID and Entra Group ID.
+2. Add or remove the member using the same SCIM `PATCH /Groups` operations described for org-level `membership` events.
+
+> **Note:** In enterprise mode, a user may belong to both an org and the enterprise. The app should only create one Entra user per GitHub user (keyed by `user.id`), regardless of how many orgs or enterprise memberships they have.
+
 ### Idempotency and Error Handling
 
 - All operations should be **idempotent**. Before creating a user, check if one already exists with a matching `externalId` (GitHub User ID) using `GET /Users?filter=externalId eq "{github-user-id}"`.
@@ -286,7 +387,9 @@ All incoming GitHub webhooks are verified using HMAC-SHA256:
 
 ## Initial Full Sync
 
-When a new installation is linked, the app performs a full sync to seed the Entra tenant:
+When setup is complete, the app performs a full sync to seed the Entra tenant.
+
+### Org Mode
 
 1. **List all org members** via `GET /orgs/{org}/members` (paginated).
 2. **Create each member** as an Entra user via SCIM `POST /Users`.
@@ -294,6 +397,18 @@ When a new installation is linked, the app performs a full sync to seed the Entr
 4. **Create each team** as an Entra group via SCIM `POST /Groups`.
 5. **For each team, list members** via `GET /orgs/{org}/teams/{team_slug}/members` (paginated).
 6. **Add members to each group** via SCIM `PATCH /Groups/{id}`.
+
+### Enterprise Mode
+
+1. **List all enterprise members** via the enterprise members REST API (paginated).
+2. **Create each member** as an Entra user via SCIM `POST /Users`.
+3. **List all enterprise teams** and create corresponding Entra groups.
+4. **For each enterprise team, list members** and add them to the corresponding Entra group.
+5. **List all orgs** in the enterprise, then for each org:
+   a. **List all org-level teams** and create Entra groups.
+   b. **For each team, list members** and add them to the corresponding group.
+
+> Users are de-duplicated by `user.id` — if a user belongs to multiple orgs within the enterprise, only one Entra user is created.
 
 The full sync runs as a background job. Progress is tracked in the database. The sync is idempotent — re-running it will skip resources that already exist.
 
@@ -399,19 +514,23 @@ The app's IdP issues ID tokens with:
 
 ## Data Model (Application Database)
 
-The application needs a persistent store for mappings and operational state.
+The application needs a persistent store for configuration, mappings, and operational state. Because the app targets a single GitHub source and a single Entra tenant, the data model is simpler than a multi-tenant SaaS app.
 
 ### Tables
 
-#### `installations`
+#### `config`
+
+A single-row table holding the deployment configuration. Uses `CHECK (id = 1)` to enforce the single-row constraint.
 
 | Column | Type | Description |
 |---|---|---|
-| `id` | UUID | Primary key |
+| `id` | INTEGER | Primary key (always 1) |
+| `mode` | TEXT | `"org"` or `"enterprise"` |
 | `github_installation_id` | BIGINT | GitHub App installation ID |
-| `github_org_login` | TEXT | GitHub Org login (e.g., "contoso") |
+| `github_target` | TEXT | GitHub Org login (org mode) or Enterprise slug (enterprise mode) |
 | `entra_tenant_id` | UUID | Microsoft Entra tenant ID |
 | `entra_verified_domain` | TEXT | Domain used for UPN construction |
+| `setup_complete` | BOOLEAN | Whether setup has finished |
 | `created_at` | TIMESTAMP | |
 | `last_sync_at` | TIMESTAMP | Last successful full sync |
 
@@ -420,8 +539,7 @@ The application needs a persistent store for mappings and operational state.
 | Column | Type | Description |
 |---|---|---|
 | `id` | UUID | Primary key |
-| `installation_id` | UUID | FK → `installations` |
-| `github_user_id` | BIGINT | GitHub user numeric ID |
+| `github_user_id` | BIGINT | GitHub user numeric ID (unique) |
 | `github_login` | TEXT | GitHub username |
 | `entra_user_id` | UUID | Entra/SCIM user ID |
 | `provisioned_at` | TIMESTAMP | |
@@ -432,9 +550,9 @@ The application needs a persistent store for mappings and operational state.
 | Column | Type | Description |
 |---|---|---|
 | `id` | UUID | Primary key |
-| `installation_id` | UUID | FK → `installations` |
-| `github_team_id` | BIGINT | GitHub team numeric ID |
+| `github_team_id` | BIGINT | GitHub team numeric ID (unique) |
 | `github_team_slug` | TEXT | GitHub team slug |
+| `team_scope` | TEXT | `"org"` or `"enterprise"` — distinguishes org teams from enterprise teams. `CHECK (team_scope IN ('org', 'enterprise'))` |
 | `entra_group_id` | UUID | Entra/SCIM group ID |
 | `created_at` | TIMESTAMP | |
 | `updated_at` | TIMESTAMP | |
@@ -444,8 +562,7 @@ The application needs a persistent store for mappings and operational state.
 | Column | Type | Description |
 |---|---|---|
 | `id` | UUID | Primary key |
-| `installation_id` | UUID | FK → `installations` |
-| `event_type` | TEXT | e.g., "organization.member_added" |
+| `event_type` | TEXT | e.g., "organization.member_added", "enterprise_team.created" |
 | `github_delivery_id` | TEXT | GitHub webhook delivery ID |
 | `status` | TEXT | "pending", "success", "failed" |
 | `error_message` | TEXT | Nullable |
@@ -480,7 +597,7 @@ The application needs a persistent store for mappings and operational state.
 
 ### Rate Limiting and Abuse Prevention
 
-- The webhook endpoint should enforce rate limiting per installation.
+- The webhook endpoint should enforce rate limiting.
 - The SCIM client should respect Entra's rate limits (429 responses) with backoff.
 - The OIDC endpoints should enforce rate limiting on authorization requests.
 
@@ -489,6 +606,27 @@ The application needs a persistent store for mappings and operational state.
 - All provisioning operations are logged in `sync_log` with GitHub delivery IDs for traceability.
 - Authentication events (sign-ins through the OIDC IdP) are logged separately.
 - Logs should not contain secrets, tokens, or PII beyond what is necessary for debugging.
+
+---
+
+## Configuration (Environment Variables)
+
+The app is configured via environment variables at deployment time:
+
+| Variable | Required | Description |
+|---|---|---|
+| `APP_MODE` | Yes | `"org"` or `"enterprise"` |
+| `GITHUB_APP_ID` | Yes | GitHub App ID |
+| `GITHUB_APP_PRIVATE_KEY` | Yes | PEM-encoded private key (or path to key file) |
+| `GITHUB_WEBHOOK_SECRET` | Yes | HMAC secret shared with GitHub (App webhook and/or enterprise webhook) |
+| `GITHUB_TARGET` | Yes | Org login (org mode) or enterprise slug (enterprise mode) |
+| `ENTRA_TENANT_ID` | Yes | Microsoft Entra tenant ID |
+| `ENTRA_CLIENT_ID` | Yes | Entra app registration client ID |
+| `ENTRA_CLIENT_SECRET` | Yes | Entra app client secret (or cert path) |
+| `ENTRA_VERIFIED_DOMAIN` | Yes | Verified domain for UPN construction |
+| `DATABASE_URL` | Yes | PostgreSQL connection string |
+| `APP_HOST` | Yes | Public base URL of the app (e.g., `https://scim-app.example.com`) |
+| `ENTERPRISE_TEAM_PREFIX` | No | Display name prefix for enterprise team groups (default: `[Enterprise]`). Enterprise mode only. |
 
 ---
 
@@ -535,9 +673,11 @@ The application needs a persistent store for mappings and operational state.
 
 5. **Billing implications:** The Entra SCIM API is metered. The initial full sync and periodic reconciliation will generate significant API call volume for large orgs. Document expected call volumes and costs.
 
-6. **Multi-org support:** The design supports one GitHub Org ↔ one Entra Tenant mapping. Future versions could support multiple orgs or multiple tenants per installation.
+6. **Enterprise team naming collisions:** Enterprise teams and org teams may share names. The app prefixes enterprise team group display names (e.g., `[Enterprise] team-name`), but the operator may want to configure this prefix. Document the default and make it configurable.
 
 7. **Domain verification:** The Entra tenant must have a verified domain for UPN construction. The setup flow should validate this before completing the link.
+
+8. **Enterprise webhook event coverage:** Enterprise webhooks are less mature than org-level App webhooks. The app should be tested against the actual events delivered by GitHub enterprise webhooks and fall back to periodic reconciliation for any gaps.
 
 ---
 
